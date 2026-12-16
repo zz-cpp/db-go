@@ -2,10 +2,26 @@ package db
 
 import (
 	"encoding/binary"
+	"errors"
+	"hash/crc32"
 	"io"
+	"math"
 )
 
-const maxLength uint64 = (1 << 32) - 1
+const (
+	maxLength uint64 = (1 << 32) - 1
+
+	checksumSize    = 4
+	keyLenSize      = 4
+	valLenSize      = 4
+	deletedFlagSize = 1
+
+	checksumOffset    = 0
+	keyLenOffset      = checksumOffset + checksumSize
+	valLenOffset      = keyLenOffset + keyLenSize
+	deletedFlagOffset = valLenOffset + valLenSize
+	entryHeaderSize   = deletedFlagOffset + deletedFlagSize
+)
 
 // Entry represents a mutable set or deletion record.
 type Entry struct {
@@ -22,45 +38,56 @@ type Entry struct {
 	deleted bool
 }
 
-// checkRep panics if the representation invariant is violated.
-func (ent *Entry) checkRep() {
-	if uint64(len(ent.key)) > maxLength || uint64(len(ent.val)) > maxLength {
-		panic("Rep invariant failed")
-	}
-}
-
 // Encode returns a fresh byte slice containing the record's binary encoding.
 //
-// require: The receiver must be non-nil.
-//
-// effects: Encode preserves the receiver's fields.
-//
-// The slice has length 9 + K + V. K is the key length in bytes. V is the
-// value length in bytes for a set record and zero for a deletion record.
-// Each range below includes its start and excludes its end.
-//
-//	[0, 4)          K as a little-endian uint32
-//	[4, 8)          V as a little-endian uint32
-//	[8, 9)          0 for a set record, 1 for a deletion record
-//	[9, 9+K)        Key bytes in order
-//	[9+K, 9+K+V)    Value bytes in order for a set record
+// The header contains the CRC32-IEEE, the key and value lengths as
+// little-endian uint32s, and the deletion flag. The payload contains the key
+// followed by the value for a set record. The checksum covers the bytes
+// after its field.
 func (ent *Entry) Encode() []byte {
-	ent.checkRep()
-	val := ent.val
-	if ent.deleted {
-		val = nil
+	// precondition
+	if ent == nil {
+		panic("db: Entry.Encode called on a nil receiver")
+	}
+	key, val, deleted := ent.key, ent.val, ent.deleted
+	keyLen := uint(len(key))
+
+	if keyLen > uint(maxLength) || uint(len(val)) > uint(maxLength) {
+		panic("db: Entry.Encode key or value length exceeds uint32")
 	}
 
-	data := make([]byte, 9+len(ent.key)+len(val))
-	binary.LittleEndian.PutUint32(data[0:4], uint32(len(ent.key)))
-	binary.LittleEndian.PutUint32(data[4:8], uint32(len(val)))
-	if ent.deleted {
-		data[8] = 1
+	if deleted {
+		val = nil
 	}
-	copy(data[9:], ent.key)
-	copy(data[9+len(ent.key):], val)
+	valLen := uint(len(val))
+
+	const maxPayloadSize = uint(math.MaxInt - entryHeaderSize)
+	// Check that the value fits before subtracting its length from the payload limit.
+	if valLen > maxPayloadSize || keyLen > maxPayloadSize-valLen {
+		panic("db: Entry.Encode record length exceeds int")
+	}
+
+	size := entryHeaderSize + keyLen + valLen
+	data := make([]byte, entryHeaderSize, size)
+	binary.LittleEndian.PutUint32(data[keyLenOffset:valLenOffset], uint32(keyLen))
+	binary.LittleEndian.PutUint32(data[valLenOffset:deletedFlagOffset], uint32(valLen))
+	if deleted {
+		data[deletedFlagOffset] = 1
+	}
+
+	data = append(data, key...)
+	data = append(data, val...)
+	if uint(len(data)) != size {
+		panic("db: Entry.Encode produced an unexpected record length")
+	}
+
+	checksum := crc32.ChecksumIEEE(data[keyLenOffset:])
+	binary.LittleEndian.PutUint32(data[checksumOffset:keyLenOffset], checksum)
 	return data
 }
+
+// ErrBadSum indicates that a record's checksum does not match its contents.
+var ErrBadSum = errors.New("bad checksum")
 
 // Decode reads one encoded key-value record from r into the receiver.
 //
@@ -69,39 +96,70 @@ func (ent *Entry) Encode() []byte {
 // effects: If r provides a complete record in the format described by
 // [Entry.Encode], Decode returns nil and replaces the receiver's key,
 // value, and deletion flag. The value of a deletion record is nil.
-//
-// If reading the record fails, Decode returns an error and preserves the
-// receiver's fields. The reader may have advanced before the error.
+//   - If err == io.EOF, the r is empty.
+//   - If err == io.ErrUnexpectedEOF, the r is incomplete.
+//   - If err == nil, the r is read completely.
+//   - If err == ErrBadSum, the check sum in r mismatched with fields in r
 func (ent *Entry) Decode(r io.Reader) error {
-	var head [9]byte
+	if ent == nil {
+		panic("db: Entry.Encode called on a nil receiver")
+	}
 
+	var head [entryHeaderSize]byte
+
+	var err error
+	// err == io.EOF, read 0.
+	// err == io.ErrUnexpectedEOF, read < len(buf)
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return err
 	}
 
-	keyLen := binary.LittleEndian.Uint32(head[0:4])
-	valLen := binary.LittleEndian.Uint32(head[4:8])
-	deleted := head[8] != 0
+	keyLen := binary.LittleEndian.Uint32(head[keyLenOffset : keyLenOffset+keyLenSize])
+
+	valLen := binary.LittleEndian.Uint32(head[valLenOffset : valLenOffset+valLenSize])
+
+	deleted := head[deletedFlagOffset] != 0
+
+	readField := func(buf []byte) error {
+		_, err := io.ReadFull(r, buf)
+		if err == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return err
+	}
 
 	key := make([]byte, keyLen)
-	val := make([]byte, valLen)
+	var val []byte
 
-	if _, err := io.ReadFull(r, key); err != nil {
+	if err = readField(key); err != nil {
 		return err
 	}
 
-	if _, err := io.ReadFull(r, val); err != nil {
-		return err
+	if !deleted {
+		val = make([]byte, valLen)
+		if err = readField(val); err != nil {
+			return err
+		}
 	}
 
-	if deleted {
-		val = nil
+	computeChecksum := func(bufs ...[]byte) uint32 {
+		h := crc32.NewIEEE()
+		for _, buf := range bufs {
+			h.Write(buf)
+		}
+		return h.Sum32()
 	}
+
+	want := binary.LittleEndian.Uint32(head[checksumOffset:keyLenOffset])
+	got := computeChecksum(head[keyLenOffset:], key, val)
+
+	if want != got {
+		return ErrBadSum
+	}
+
 	ent.key = key
 	ent.val = val
 	ent.deleted = deleted
-
-	ent.checkRep()
 
 	return nil
 }

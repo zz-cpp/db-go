@@ -27,14 +27,25 @@ func (log *Log) Write(ent *Entry) error {
 	return log.fp.Sync()
 }
 
+// Read decodes the next valid log entry.
+//
+// If eof is true, replay must stop because the log has
+// ended or an incomplete record was encountered.
+//
+// If eof is false and err is nil, ent contains a valid record.
+//
+// Other I/O errors are propagated to the caller.
 func (log *Log) Read(ent *Entry) (eof bool, err error) {
 	err = ent.Decode(log.fp)
-	if err == io.EOF {
-		return true, nil
-	} else if err != nil {
-		return false, err
-	} else {
+	switch err {
+	case nil:
 		return false, nil
+	case io.EOF:
+		return true, nil
+	case io.ErrUnexpectedEOF, ErrBadSum:
+		return true, nil
+	default:
+		return false, err
 	}
 }
 

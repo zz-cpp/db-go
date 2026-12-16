@@ -44,10 +44,9 @@ func (kv *KV) Open() error {
 	}
 
 	ent := Entry{}
-	// debug
-	replayed := 0
 
 	// replay according to the WAL log file.
+	// eof represents the log end. If the log is bad checksum or unexpected eof, it will end using eof is true.
 	for {
 		eof, err := kv.log.Read(&ent)
 		if err != nil {
@@ -63,8 +62,6 @@ func (kv *KV) Open() error {
 		} else {
 			delete(kv.mem, string(ent.key))
 		}
-
-		replayed++
 
 	}
 

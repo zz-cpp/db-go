@@ -31,6 +31,6 @@
 
 采用 Reading 2 的乘法示例。Go 的 `func TestXxx(t *testing.T)` 对应示例的 `describe`，策略写在函数体开头。独立分区的所有组合都有用例时写 `cover the cartesian product of these partitions:`。只要求每个子域至少出现一次时写 `cover the subdomains of these partitions:`。每个分区单独一行。单个 `it("covers …")` 对应 `t.Run("covers …", ...)`，表驱动测试把同样的描述写在每行的 `name` 里，交给 `t.Run(tc.name, ...)`。[6.102 R02 · Documenting your testing strategy](https://web.mit.edu/6.102/www/sp26/classes/02-testing/#documenting_your_testing_strategy) · [Go testing.T.Run](https://pkg.go.dev/testing#T.Run)
 
-本项目的完整可运行示例见 [TestEntryRecordFormat](../internal/db/kv_entry_test.go)。键和值各有空、非空两种状态，四种组合都有样本。长度的 255 和 256 两侧分别取样。
+本项目的完整可运行示例见 [TestEntryEncodeSet](../internal/db/kv_entry_test.go)。键和值各有空、非空两种状态，四种组合都有样本。长度的 255 和 256 两侧分别取样。
 
 原例来自 Rob Miller、Max Goldman 等人编写的 MIT 6.102 Software Construction，Spring 2026。课程材料采用 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。
